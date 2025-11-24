@@ -3,6 +3,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from sqlmodel import func, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from app.api.deps import CurrentUser, SessionDep
 from app.models import Item, ItemCreate, ItemPublic, ItemsPublic, ItemUpdate, Message
@@ -10,33 +11,44 @@ from app.models import Item, ItemCreate, ItemPublic, ItemsPublic, ItemUpdate, Me
 router = APIRouter(prefix="/items", tags=["items"])
 
 
+def get_items_query(current_user: CurrentUser) -> SelectOfScalar:
+    """Build the base query for items based on user permissions."""
+    if current_user.is_superuser:
+        return select(Item)
+    else:
+        return select(Item).where(Item.owner_id == current_user.id)
+
+
 @router.get("/", response_model=ItemsPublic)
 def read_items(
-    session: SessionDep, current_user: CurrentUser, skip: int = 0, limit: int = 100
+    session: SessionDep, 
+    current_user: CurrentUser, 
+    skip: int = 0, 
+    limit: int = 100,
+    q: str | None = None  # Add search query parameter
 ) -> Any:
     """
-    Retrieve items.
+    Retrieve items with optional search functionality.
     """
-
-    if current_user.is_superuser:
-        count_statement = select(func.count()).select_from(Item)
-        count = session.exec(count_statement).one()
-        statement = select(Item).offset(skip).limit(limit)
-        items = session.exec(statement).all()
-    else:
-        count_statement = (
-            select(func.count())
-            .select_from(Item)
-            .where(Item.owner_id == current_user.id)
-        )
-        count = session.exec(count_statement).one()
-        statement = (
-            select(Item)
-            .where(Item.owner_id == current_user.id)
-            .offset(skip)
-            .limit(limit)
-        )
-        items = session.exec(statement).all()
+    # Build base query
+    items_query = get_items_query(current_user)
+    
+    # Apply search filter if provided
+    if q:
+        search_filter = Item.title.ilike(f"%{q}%")
+        if Item.description is not None:
+            search_filter = search_filter | Item.description.ilike(f"%{q}%")
+        items_query = items_query.where(search_filter)
+    
+    # Count total items
+    count_statement = select(func.count()).select_from(
+        items_query.subquery()
+    )
+    count = session.exec(count_statement).one()
+    
+    # Apply pagination
+    items_query = items_query.offset(skip).limit(limit)
+    items = session.exec(items_query).all()
 
     return ItemsPublic(data=items, count=count)
 
